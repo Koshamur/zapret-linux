@@ -1,0 +1,16 @@
+[Unit]
+Description=zapret-linux DPI bypass (nfqws2 + nftables)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart="@ROOT@/zapretctl" _service_run
+ExecStopPost="@ROOT@/zapretctl" _service_cleanup
+Restart=on-failure
+RestartSec=2
+StartLimitBurst=5
+StartLimitIntervalSec=30
+LimitNOFILE=8192
+
+[Install]
+WantedBy=multi-user.target

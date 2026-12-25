@@ -1,0 +1,1462 @@
+#!/usr/bin/env bash
+# zapretctl - менеджер zapret-linux (Linux-порт Flowseal/zapret-discord-youtube)
+# Запуск без аргументов открывает интерактивное меню (аналог service.bat).
+set -uo pipefail
+
+SELF="$(readlink -f -- "${BASH_SOURCE[0]}")"
+ROOT="$(dirname "$SELF")"
+export ZAPRET_ROOT="$ROOT"
+
+# shellcheck source=lib/common.sh
+. "$ROOT/lib/common.sh"
+
+# Upstream Flowseal endpoints
+GITHUB_VERSION_URL="https://raw.githubusercontent.com/Flowseal/zapret-discord-youtube/refs/heads/main/.service/version.txt"
+GITHUB_RELEASE_URL="https://github.com/Flowseal/zapret-discord-youtube/releases/tag/"
+GITHUB_DOWNLOAD_URL="https://github.com/Flowseal/zapret-discord-youtube/releases/latest"
+
+# ---------------------------------------------------------------------------
+# Usage
+# ---------------------------------------------------------------------------
+
+usage() {
+	cat <<'EOF'
+zapretctl - менеджер zapret-linux (nfqws2 + nftables)
+
+Использование:
+  zapretctl [команда] [аргументы]
+
+Без аргументов (в терминале) открывается интерактивное меню.
+
+Служба и запуск:
+  menu                          Интерактивное меню (аналог service.bat)
+  list                          Список стратегий (general*.args) с номерами
+  start [стратегия]             Запустить стратегию (номер или имя; по умолчанию активная)
+  stop                          Остановить zapret-linux
+  restart [стратегия]           Перезапустить (при необходимости со сменой стратегии)
+  status                        Показать состояние службы, процесса, nftables и настроек
+  install-service [стратегия]   Установить/переустановить systemd-службу и запустить её
+  uninstall-service             Остановить и удалить systemd-службу
+  show [стратегия]              Показать итоговую команду запуска nfqws2
+
+Настройки:
+  game [status|disabled|all|tcp|udp|range <tcp|udp|all> <порты>]
+                                Game Filter (без аргументов — интерактивное меню)
+  ipset [status|any|none|loaded|toggle]
+                                Режим IPSet-фильтра
+  youtube-ws [status|disabled|ws-fake|ws-disorder|ws-disorder2]
+                                Режим YouTube WS
+  update-check [status|on|off]  Автопроверка обновлений
+  replace-fakes [тип номер]     Замена ACTIVE_DISCORD_UDP.bin / ACTIVE_GAME_UDP.bin
+                                (тип 1 = Discord UDP, 2 = GameFilter UDP; без аргументов — меню)
+
+Обновления:
+  update-lists                  Скачать свежий ipset-all.txt (Flowseal)
+  update-hosts [--force|--remove]
+                                Обновить/удалить управляемый блок в /etc/hosts (нужен root)
+  check-updates [--soft]        Проверить наличие новой версии у Flowseal
+
+Инструменты:
+  diagnostics                   Диагностика системы (nft, nfqws2, DNS, VPN, hosts...)
+  test-zapret [опции]           Тесты стратегий (utils/test-zapret.sh)
+  version                       Версия порта
+
+Переменные окружения:
+  ZAPRET_NO_UPDATE_CHECK=1      Не проверять обновления при старте меню
+  TEST_CURL_TIMEOUT, TEST_MAX_PARALLEL, MONITOR_TIMEOUT, MONITOR_RANGE,
+  MONITOR_MAX_PARALLEL, MONITOR_HOST — параметры тестов (см. README)
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# Simple helpers
+# ---------------------------------------------------------------------------
+
+update_check_enabled() {
+	[ -f "$UTILS/check_updates.enabled" ]
+}
+
+update_check_status() {
+	if update_check_enabled; then echo "enabled"; else echo "disabled"; fi
+}
+
+# Print numbered strategies (1-based). Optionally mark active with '*'.
+print_strategy_list() {
+	local mark_active="${1:-1}"
+	local active=""
+	active="$(get_active_strategy 2>/dev/null || true)"
+	local -a names=()
+	mapfile -t names < <(list_strategies)
+	local i name mark
+	for i in "${!names[@]}"; do
+		name="${names[$i]}"
+		mark=" "
+		if [ "$mark_active" = "1" ] && [ "$name" = "$active" ]; then
+			mark="*"
+		fi
+		printf '  %s %2d. %s\n' "$mark" "$((i + 1))" "$name"
+	done
+}
+
+# Prompt for a strategy number or name; prints resolved name.
+read_strategy_choice() {
+	local prompt="${1:-Выберите стратегию (номер или имя, 0 — отмена): }"
+	local input resolved
+	while true; do
+		print_strategy_list 1
+		printf '\n'
+		if ! read -r -p "$prompt" input; then
+			return 1
+		fi
+		[ "$input" = "0" ] && return 1
+		[ -n "$input" ] || continue
+		if resolved="$(resolve_strategy "$input")"; then
+			printf '%s\n' "$resolved"
+			return 0
+		fi
+		print_red "Стратегия не найдена: $input"
+		pause
+	done
+}
+
+# Validate a strategy by running nfqws2 in --dry-run mode
+validate_strategy() {
+	local strategy="$1"
+	local -a args=()
+	build_nfqws_args "$strategy" args || return 1
+	( cd "$ROOT" && "$NFQWS2" --dry-run --chdir="$ROOT" --qnum="$QNUM" --fwmark="$FW_MARK" "${args[@]}" ) >/dev/null 2>&1
+}
+
+active_status_summary() {
+	local active
+	active="$(get_active_strategy 2>/dev/null || true)"
+	if [ -n "$active" ]; then
+		printf 'Стратегия: %s' "$active"
+	else
+		printf 'Стратегия: не выбрана'
+	fi
+}
+
+# ---------------------------------------------------------------------------
+# Game Filter menu / CLI
+# ---------------------------------------------------------------------------
+
+game_menu() {
+	local choice
+	while true; do
+		game_load
+		[ -t 1 ] && clear
+		echo
+		echo "  Game Filter [$GF_MODE]"
+		echo
+		[ "$GF_MODE" = "disabled" ] && echo "    1. * Отключён" || echo "    1.   Отключён"
+		[ "$GF_MODE" = "all" ]      && echo "    2. * TCP и UDP" || echo "    2.   TCP и UDP"
+		[ "$GF_MODE" = "tcp" ]      && echo "    3. * TCP" || echo "    3.   TCP"
+		[ "$GF_MODE" = "udp" ]      && echo "    4. * UDP" || echo "    4.   UDP"
+		echo
+		echo "    5. Изменить диапазон TCP (сейчас: $GF_TCP_RANGE)"
+		echo "    6. Изменить диапазон UDP (сейчас: $GF_UDP_RANGE)"
+		echo "    7. Изменить диапазоны TCP и UDP"
+		echo
+		echo "    0. Назад"
+		echo
+		read -r -p "  Выберите пункт (0-7): " choice || choice=0
+		case "${choice:-0}" in
+			0) return 0 ;;
+			1) GF_MODE="disabled" ;;
+			2) GF_MODE="all" ;;
+			3) GF_MODE="tcp" ;;
+			4) GF_MODE="udp" ;;
+			5) game_change_range tcp || continue ;;
+			6) game_change_range udp || continue ;;
+			7) game_change_range all || continue ;;
+			*) return 0 ;;
+		esac
+		game_save
+		print_yellow "Перезапустите zapret (zapretctl restart), чтобы применить изменения."
+		pause
+	done
+}
+
+game_change_range() {
+	local what="$1" input validated
+	echo
+	echo "Изменение диапазона портов: $what (пример: 1024-1934,1936-65535; по умолчанию: 1024-65535)"
+	read -r -p "Введите порты/диапазоны: " input || return 1
+	if ! validated="$(validate_range "$input")"; then
+		print_red "Некорректный ввод. Укажите порты/диапазоны через запятую (1-65535)."
+		pause
+		return 1
+	fi
+	case "$what" in
+		tcp) GF_TCP_RANGE="$validated" ;;
+		udp) GF_UDP_RANGE="$validated" ;;
+		all) GF_TCP_RANGE="$validated"; GF_UDP_RANGE="$validated" ;;
+	esac
+	return 0
+}
+
+cmd_game() {
+	local sub="${1:-menu}"
+	shift || true
+	game_load
+	case "$sub" in
+		menu|"")
+			game_menu
+			return 0
+			;;
+		status)
+			printf 'Game Filter: %s\n' "$GF_MODE"
+			printf '  Статус: %s\n' "$GF_STATUS"
+			printf '  TCP: %s (в стратегиях: %s)\n' "$GF_TCP_RANGE" "$GF_TCP"
+			printf '  UDP: %s (в стратегиях: %s)\n' "$GF_UDP_RANGE" "$GF_UDP"
+			return 0
+			;;
+		disabled|off) GF_MODE="disabled"; game_save; print_green "Game Filter: disabled" ;;
+		all|on)       GF_MODE="all";      game_save; print_green "Game Filter: all (TCP и UDP)" ;;
+		tcp)          GF_MODE="tcp";      game_save; print_green "Game Filter: tcp" ;;
+		udp)          GF_MODE="udp";      game_save; print_green "Game Filter: udp" ;;
+		range|set-range)
+			local what="${1:-}" range="${2:-}" validated
+			case "$what" in tcp|udp|all) ;; *) die "Использование: zapretctl game range <tcp|udp|all> <порты>" ;; esac
+			validated="$(validate_range "$range")" || die "Некорректный диапазон портов: $range"
+			case "$what" in
+				tcp) GF_TCP_RANGE="$validated" ;;
+				udp) GF_UDP_RANGE="$validated" ;;
+				all) GF_TCP_RANGE="$validated"; GF_UDP_RANGE="$validated" ;;
+			esac
+			game_save
+			print_green "Диапазон $what: $validated"
+			;;
+		*)
+			die "Неизвестная подкоманда game: $sub (status|disabled|all|tcp|udp|range)"
+			;;
+	esac
+	if service_is_active || [ -n "$(list_nfqws_pids 2>/dev/null)" ]; then
+		print_yellow "Изменения вступят в силу после перезапуска: zapretctl restart"
+	fi
+}
+
+# ---------------------------------------------------------------------------
+# YouTube WS menu / CLI
+# ---------------------------------------------------------------------------
+
+yws_menu() {
+	local -a modes=(disabled ws-fake ws-disorder ws-disorder2)
+	local choice i
+	while true; do
+		yws_build
+		[ -t 1 ] && clear
+		echo
+		echo "  YouTube WS [$YWS_MODE]"
+		echo
+		for i in "${!modes[@]}"; do
+			printf '    %d. %s\n' "$((i + 1))" "${modes[$i]}"
+		done
+		echo "    0. Назад"
+		echo
+		read -r -p "  Выберите пункт (0-4): " choice || choice=0
+		choice="${choice:-0}"
+		if [ "$choice" = "0" ]; then
+			return 0
+		fi
+		if [[ "$choice" =~ ^[1-4]$ ]]; then
+			YWS_MODE="${modes[$((choice - 1))]}"
+			yws_save
+			print_green "YouTube WS: $YWS_MODE"
+			print_yellow "Перезапустите zapret (zapretctl restart), чтобы применить изменения."
+			pause
+			return 0
+		fi
+	done
+}
+
+cmd_youtube_ws() {
+	local sub="${1:-status}"
+	yws_build
+	case "$sub" in
+		status)
+			printf 'YouTube WS: %s\n' "$YWS_MODE"
+			printf '  Опции: %s\n' "${YWS_OPTIONS[*]:-—}"
+			printf '  Профиль: %s\n' "${YWS_PROFILE[*]:-—}"
+			;;
+		menu) yws_menu ;;
+		disabled|ws-fake|ws-disorder|ws-disorder2)
+			YWS_MODE="$sub"
+			yws_save
+			print_green "YouTube WS: $YWS_MODE"
+			if service_is_active || [ -n "$(list_nfqws_pids 2>/dev/null)" ]; then
+				print_yellow "Изменения вступят в силу после перезапуска: zapretctl restart"
+			fi
+			;;
+		*)
+			die "Неизвестный режим YouTube WS: $sub (disabled|ws-fake|ws-disorder|ws-disorder2)"
+			;;
+	esac
+}
+
+# ---------------------------------------------------------------------------
+# IPSet
+# ---------------------------------------------------------------------------
+
+cmd_ipset() {
+	local sub="${1:-status}"
+	case "$sub" in
+		status)
+			printf 'IPSet: %s\n' "$(ipset_status)"
+			;;
+		any|none|loaded)
+			local old
+			old="$(ipset_status)"
+			ipset_set_mode "$sub" || die "Не удалось переключить IPSet в режим '$sub'"
+			print_green "IPSet: $old -> $(ipset_status)"
+			if service_is_active || [ -n "$(list_nfqws_pids 2>/dev/null)" ]; then
+				print_yellow "Изменения вступят в силу после перезапуска: zapretctl restart"
+			fi
+			;;
+		toggle)
+			local old new
+			old="$(ipset_status)"
+			ipset_toggle || die "Не удалось переключить режим IPSet"
+			new="$(ipset_status)"
+			print_green "IPSet: $old -> $new"
+			if service_is_active || [ -n "$(list_nfqws_pids 2>/dev/null)" ]; then
+				print_yellow "Изменения вступят в силу после перезапуска: zapretctl restart"
+			fi
+			;;
+		*)
+			die "Неизвестная подкоманда ipset: $sub (status|any|none|loaded|toggle)"
+			;;
+	esac
+}
+
+# ---------------------------------------------------------------------------
+# Auto-update check switch
+# ---------------------------------------------------------------------------
+
+cmd_update_check() {
+	local sub="${1:-status}"
+	case "$sub" in
+		status)
+			printf 'Auto-Update Check: %s\n' "$(update_check_status)"
+			;;
+		on)
+			mkdir -p "$UTILS"
+			printf 'ENABLED\n' > "$UTILS/check_updates.enabled"
+			print_green "Auto-Update Check: enabled"
+			;;
+		off)
+			rm -f "$UTILS/check_updates.enabled"
+			print_green "Auto-Update Check: disabled"
+			;;
+		toggle)
+			if update_check_enabled; then cmd_update_check off; else cmd_update_check on; fi
+			;;
+		*)
+			die "Неизвестная подкоманда update-check: $sub (status|on|off|toggle)"
+			;;
+	esac
+}
+
+# ---------------------------------------------------------------------------
+# Replace active fakes
+# ---------------------------------------------------------------------------
+
+# Prints fake index (1-based), name, hash for all *.bin except ACTIVE_* / nfqws2
+fake_list_names() {
+	local f b
+	for f in "$BIN"/*.bin; do
+		[ -e "$f" ] || continue
+		b="$(basename "$f")"
+		case "$b" in
+			ACTIVE_*) continue ;;
+		esac
+		printf '%s.bin\n' "${b%.bin}"
+	done | sort -V
+}
+
+fake_hash_of() {
+	sha256sum "$1" 2>/dev/null | awk '{print $1}'
+}
+
+# Prints name of the fake whose contents match the given ACTIVE file (or "(not found)")
+fake_current_name() {
+	local active="$1" h name
+	[ -f "$active" ] || { printf '(not found)'; return; }
+	h="$(fake_hash_of "$active")"
+	[ -n "$h" ] || { printf '(not found)'; return; }
+	while IFS= read -r name; do
+		[ -f "$BIN/$name" ] || continue
+		if [ "$(fake_hash_of "$BIN/$name")" = "$h" ]; then
+			printf '%s' "${name%.bin}"
+			return
+		fi
+	done < <(fake_list_names)
+	printf '(not found)'
+}
+
+replace_fake_once() {
+	local type="$1" number="$2"
+	local active="" src="" name=""
+	case "$type" in
+		1) active="$BIN/ACTIVE_DISCORD_UDP.bin" ;;
+		2) active="$BIN/ACTIVE_GAME_UDP.bin" ;;
+		*) print_red "Неверный тип фейка (1 = Discord UDP, 2 = GameFilter UDP)."; return 1 ;;
+	esac
+	[ -d "$BIN" ] || { print_red "Папка bin не найдена."; return 1; }
+	[[ "$number" =~ ^[0-9]+$ ]] || { print_red "Неверный номер файла фейка."; return 1; }
+	local count=0 i=0
+	while IFS= read -r name; do
+		count=$((count + 1))
+		if [ "$count" -eq "$((10#$number))" ]; then
+			src="$BIN/$name"
+		fi
+	done < <(fake_list_names)
+	if [ -z "$src" ] || [ ! -f "$src" ]; then
+		print_red "Неверный номер файла фейка."
+		return 1
+	fi
+	if cp -f "$src" "$active"; then
+		print_green "Активный фейк заменён: $src -> $(basename "$active")"
+		return 0
+	fi
+	print_red "Не удалось заменить активный фейк."
+	return 1
+}
+
+replace_fakes_menu() {
+	local -a names=()
+	local choice type number
+	while true; do
+		[ -t 1 ] && clear
+		mapfile -t names < <(fake_list_names)
+		echo
+		echo "Введите тип фейка и номер файла-заменителя."
+		echo "Пример: 1 4 (заменить Discord UDP на файл номер 4)"
+		echo "        2 1 (заменить GameFilter UDP на файл номер 1)"
+		echo
+		echo "  ----------------------------------------"
+		echo
+		echo "Типы фейков:"
+		echo "  1. Discord UDP     (сейчас: $(fake_current_name "$BIN/ACTIVE_DISCORD_UDP.bin"))"
+		echo "  2. GameFilter UDP  (сейчас: $(fake_current_name "$BIN/ACTIVE_GAME_UDP.bin"))"
+		echo
+		echo "Файлы фейков:"
+		local i
+		for i in "${!names[@]}"; do
+			printf '  %2d. %s\n' "$((i + 1))" "${names[$i]}"
+		done
+		echo
+		echo "  0. Назад (или Enter)"
+		echo
+		read -r -p "Введите выбор: " choice || return 0
+		[ -z "$choice" ] && return 0
+		[ "$choice" = "0" ] && return 0
+		if ! read -r type number <<< "$choice" || [ -z "${type:-}" ] || [ -z "${number:-}" ]; then
+			print_red "Введите два числа: тип и номер файла."
+			pause
+			continue
+		fi
+		replace_fake_once "$type" "$number" || true
+		pause
+	done
+}
+
+cmd_replace_fakes() {
+	local type="${1:-}" number="${2:-}"
+	if [ -n "$type" ] && [ -n "$number" ]; then
+		replace_fake_once "$type" "$number" || exit 1
+	else
+		replace_fakes_menu
+	fi
+}
+
+# ---------------------------------------------------------------------------
+# Updates: IPSet list, hosts, version check
+# ---------------------------------------------------------------------------
+
+cmd_update_lists() {
+	mkdir -p "$LISTS" 2>/dev/null || true
+	local tmp
+	tmp="$(mktemp)" || die "Не удалось создать временный файл"
+	printf 'Загрузка ipset-листа...\n'
+	if ! curl -fsSL --retry 2 --connect-timeout 10 --max-time 180 \
+		-H 'Cache-Control: no-cache' "$IPSET_URL" -o "$tmp"; then
+		rm -f "$tmp"
+		die "Не удалось скачать $IPSET_URL"
+	fi
+	if ! validate_ipset_file "$tmp"; then
+		rm -f "$tmp"
+		die "Скачанный файл не похож на список IP-подсетей (возможно, ошибка или HTML)."
+	fi
+	if ! cp -f "$tmp" "$LISTS/ipset-all.txt" 2>/dev/null || \
+	   ! cp -f "$tmp" "$LISTS/ipset-all.txt.backup" 2>/dev/null; then
+		rm -f "$tmp"
+		die "Нет прав на запись в $LISTS (запустите через sudo)."
+	fi
+	rm -f "$tmp"
+	local count
+	count="$(grep -cv '^[[:space:]]*$' "$LISTS/ipset-all.txt" || true)"
+	print_green "IPSet-лист обновлён: $count записей. Режим IPSet: loaded."
+	if service_is_active || [ -n "$(list_nfqws_pids 2>/dev/null)" ]; then
+		print_yellow "Перезапустите zapret (zapretctl restart), чтобы применить список."
+	fi
+}
+
+# Rewrite /etc/hosts: strip old managed block, keep the rest, append new block.
+# Returns 0 = updated, 2 = already up to date, 1 = error.
+hosts_write_block() {
+	local content_file="$1" force="${2:-0}" hosts_file="$HOSTS_FILE"
+	local tmp dir
+	dir="$(dirname "$hosts_file")"
+	tmp="$(mktemp "$dir/.hosts.zapret.XXXXXX")" || return 1
+
+	# Remove existing managed block and trailing blank lines, then append a
+	# freshly generated block. Doing this in one awk pass keeps the operation
+	# idempotent (re-running with the same content yields an identical file).
+	if [ -f "$hosts_file" ]; then
+		awk -v begin="$HOSTS_BEGIN" -v end="$HOSTS_END" -v content="$content_file" '
+			$0 == begin { skip = 1; next }
+			$0 == end   { skip = 0; next }
+			!skip       { lines[++n] = $0 }
+			END {
+				while (n > 0 && lines[n] ~ /^[[:space:]]*$/) n--
+				for (i = 1; i <= n; i++) print lines[i]
+				if (n > 0) print ""
+				print begin
+				while ((getline line < content) > 0) print line
+				close(content)
+				print end
+			}
+		' "$hosts_file" > "$tmp" || { rm -f "$tmp"; return 1; }
+	else
+		{
+			printf '%s\n' "$HOSTS_BEGIN"
+			cat "$content_file"
+			printf '%s\n' "$HOSTS_END"
+		} > "$tmp" || { rm -f "$tmp"; return 1; }
+	fi
+
+	if [ "$force" != "1" ] && [ -f "$hosts_file" ] && cmp -s "$hosts_file" "$tmp"; then
+		rm -f "$tmp"
+		return 2
+	fi
+
+	if [ -f "$hosts_file" ]; then
+		chmod --reference="$hosts_file" "$tmp" 2>/dev/null || chmod 644 "$tmp"
+		cp -f "$hosts_file" "$HOSTS_BACKUP" 2>/dev/null || true
+	else
+		chmod 644 "$tmp"
+	fi
+	mv -f "$tmp" "$hosts_file"
+	return 0
+}
+
+cmd_update_hosts() {
+	local mode="${1:-update}"
+	require_root
+	if [ "$mode" = "--remove" ] || [ "$mode" = "remove" ]; then
+		[ -f "$HOSTS_FILE" ] || die "$HOSTS_FILE не найден"
+		awk -v begin="$HOSTS_BEGIN" -v end="$HOSTS_END" '
+			$0 == begin { skip = 1; next }
+			$0 == end   { skip = 0; next }
+			!skip       { print }
+		' "$HOSTS_FILE" > "$HOSTS_FILE.zapret.tmp" || die "Не удалось обработать $HOSTS_FILE"
+		cp -f "$HOSTS_FILE" "$HOSTS_BACKUP" 2>/dev/null || true
+		mv -f "$HOSTS_FILE.zapret.tmp" "$HOSTS_FILE"
+		print_green "Управляемый блок zapret-linux удалён из $HOSTS_FILE (бэкап: $HOSTS_BACKUP)."
+		return 0
+	fi
+
+	local tmp
+	tmp="$(mktemp)" || die "Не удалось создать временный файл"
+	printf 'Загрузка hosts-файла...\n'
+	if ! curl -fsSL --connect-timeout 10 --max-time 40 \
+		-H 'Cache-Control: no-cache' "$HOSTS_URL?t=$RANDOM$RANDOM$RANDOM" -o "$tmp"; then
+		rm -f "$tmp"
+		die "Не удалось скачать $HOSTS_URL"
+	fi
+	if [ ! -s "$tmp" ]; then
+		rm -f "$tmp"
+		die "Скачанный файл hosts пуст."
+	fi
+	sed -i 's/\r$//' "$tmp"
+	if ! grep -Eq '^[[:space:]]*[0-9a-fA-F:.]+[[:space:]]+[^[:space:]]' "$tmp"; then
+		rm -f "$tmp"
+		die "Скачанный файл hosts не содержит корректных записей."
+	fi
+
+	local force=0
+	if [ "$mode" = "--force" ] || [ "$mode" = "force" ]; then
+		force=1
+	fi
+	local rc=0
+	hosts_write_block "$tmp" "$force" || rc=$?
+	if [ "$rc" -eq 2 ]; then
+		rm -f "$tmp"
+		print_green "Файл hosts уже актуален (блок zapret-linux не изменён)."
+		return 0
+	elif [ "$rc" -ne 0 ]; then
+		rm -f "$tmp"
+		die "Не удалось обновить $HOSTS_FILE"
+	fi
+	local count
+	count="$(grep -cv '^[[:space:]]*$' "$tmp" || true)"
+	rm -f "$tmp"
+	print_green "Файл hosts обновлён: добавлен управляемый блок ($count записей). Бэкап: $HOSTS_BACKUP"
+}
+
+fetch_latest_version() {
+	curl -fsSL --connect-timeout 2 --max-time 4 \
+		-H 'Cache-Control: no-cache' "$GITHUB_VERSION_URL" 2>/dev/null \
+		| tr -d '\r\n[:space:]'
+}
+
+cmd_check_updates() {
+	local soft=0
+	[ "${1:-}" = "--soft" ] && soft=1
+	local latest
+	latest="$(fetch_latest_version)"
+	if [ -z "$latest" ]; then
+		if [ "$soft" = "1" ]; then return 0; fi
+		print_yellow "Не удалось получить последнюю версию с GitHub. Это не влияет на работу zapret."
+		return 0
+	fi
+	local local_base="${VERSION%-linux}"
+	if [ "$local_base" = "$latest" ]; then
+		if [ "$soft" = "1" ]; then return 0; fi
+		print_green "Установлена последняя версия: $latest (Linux-порт: $VERSION)"
+		return 0
+	fi
+	print_yellow "Доступна новая версия: $latest"
+	print_yellow "Страница релиза: ${GITHUB_RELEASE_URL}${latest}"
+	print_yellow "Ссылка на скачивание: $GITHUB_DOWNLOAD_URL"
+	return 1
+}
+
+# ---------------------------------------------------------------------------
+# Diagnostics
+# ---------------------------------------------------------------------------
+
+DIAG_OK=0
+DIAG_WARN=0
+DIAG_FAIL=0
+diag_ok()   { DIAG_OK=$((DIAG_OK + 1));   print_green "[OK] $*"; }
+diag_warn() { DIAG_WARN=$((DIAG_WARN + 1)); print_yellow "[?] $*"; }
+diag_fail() { DIAG_FAIL=$((DIAG_FAIL + 1)); print_red "[X] $*"; }
+diag_info() { printf '     %s\n' "$*"; }
+
+cmd_diagnostics() {
+	DIAG_OK=0; DIAG_WARN=0; DIAG_FAIL=0
+	local running=0
+	local -a run_pids=()
+	mapfile -t run_pids < <(list_nfqws_pids)
+	[ "${#run_pids[@]}" -gt 0 ] && running=1
+
+	print_cyan "=== ДИАГНОСТИКА ZAPRET-LINUX ==="
+	echo "  Версия порта : $VERSION (Flowseal base 2.0.0)"
+	echo "  Каталог      : $ROOT"
+	echo
+
+	# --- Права и зависимости ---
+	if [ "$(id -u)" -eq 0 ]; then
+		diag_ok "Права root"
+	else
+		diag_warn "Запуск не от root: часть проверок (nft, modprobe, sysctl) недоступна"
+	fi
+
+	if [ -x "$NFQWS2" ]; then
+		diag_ok "nfqws2 найден: $("$NFQWS2" --version 2>/dev/null | head -n 1)"
+	else
+		diag_fail "nfqws2 не найден или не исполняемый: $NFQWS2"
+	fi
+
+	local c missing=""
+	for c in nft curl ip sha256sum; do
+		have "$c" || missing="$missing $c"
+	done
+	if [ -z "$missing" ]; then
+		diag_ok "Базовые утилиты на месте (nft, curl, ip, sha256sum)"
+	else
+		diag_fail "Не найдены обязательные команды:$missing"
+	fi
+	if have ping; then
+		diag_ok "ping найден"
+	else
+		diag_warn "ping не найден: проверки задержки в стандартных тестах будут показывать Timeout"
+	fi
+	if have jq || have python3; then
+		diag_ok "jq или python3 найден (для DPI-тестов)"
+	else
+		diag_warn "Не найдены jq/python3: DPI-тесты (suites JSON) работать не смогут"
+	fi
+	if have systemctl; then
+		if systemd_available; then
+			diag_ok "systemd доступен"
+		else
+			diag_warn "systemctl есть, но systemd не является PID 1 (контейнер/чрут?)"
+		fi
+	else
+		diag_warn "systemctl не найден — возможен только standalone-режим"
+	fi
+
+	# --- Ядро / модули ---
+	if [ "$(id -u)" -eq 0 ] && have modprobe; then
+		modprobe nfnetlink_queue 2>/dev/null || true
+		modprobe nf_conntrack 2>/dev/null || true
+	fi
+	if [ -d /sys/module/nfnetlink_queue ]; then
+		diag_ok "Модуль ядра nfnetlink_queue загружен"
+	else
+		if [ "$running" -eq 1 ]; then
+			diag_fail "Модуль nfnetlink_queue не загружен, хотя nfqws2 запущен"
+		else
+			diag_warn "Модуль nfnetlink_queue не загружен (загрузится при запуске nfqws2)"
+		fi
+	fi
+	if [ -d /sys/module/nf_conntrack ]; then
+		diag_ok "Модуль ядра nf_conntrack загружен"
+	else
+		diag_info "Модуль nf_conntrack ещё не загружен (обычно загружается при первом использовании ct в nftables)"
+	fi
+
+	# --- nftables ---
+	if [ "$(id -u)" -eq 0 ]; then
+		if nft list table inet "$NFT_TABLE" >/dev/null 2>&1; then
+			local rule_count
+			rule_count="$(nft -a list table inet "$NFT_TABLE" 2>/dev/null | grep -c 'queue ' || true)"
+			diag_ok "Таблица nftables inet $NFT_TABLE загружена (правил queue: $rule_count)"
+			if [ "$rule_count" -lt 2 ]; then
+				diag_fail "В таблице inet $NFT_TABLE слишком мало правил queue — перезапустите zapret"
+			fi
+		else
+			if [ "$running" -eq 1 ]; then
+				diag_fail "Таблица nftables inet $NFT_TABLE отсутствует, хотя nfqws2 запущен"
+			else
+				diag_ok "Таблица nftables inet $NFT_TABLE не загружена (zapret не запущен — это нормально)"
+			fi
+		fi
+	else
+		diag_warn "Проверка nftables пропущена (нужен root)"
+	fi
+
+	# --- Процесс ---
+	if [ "$running" -eq 1 ]; then
+		diag_ok "nfqws2 запущен (PID: ${run_pids[*]})"
+	else
+		diag_warn "nfqws2 не запущен"
+	fi
+
+	# --- systemd ---
+	if service_unit_installed; then
+		if systemd_available; then
+			local st en
+			st="$(systemctl is-active "$SERVICE_NAME" 2>/dev/null || true)"
+			en="$(systemctl is-enabled "$SERVICE_NAME" 2>/dev/null || true)"
+			if [ "$st" = "active" ]; then
+				diag_ok "Служба $SERVICE_NAME: active (enabled: $en)"
+			else
+				diag_warn "Служба $SERVICE_NAME установлена, состояние: ${st:-unknown} (enabled: ${en:-unknown})"
+			fi
+		else
+			diag_info "Юнит $SERVICE_NAME установлен, но systemd не активен — используется standalone-запуск"
+		fi
+	else
+		diag_info "Служба $SERVICE_NAME не установлена (standalone-режим)"
+	fi
+
+	# --- sysctl ---
+	local tcpts be_lib
+	if [ -r /proc/sys/net/ipv4/tcp_timestamps ]; then
+		tcpts="$(cat /proc/sys/net/ipv4/tcp_timestamps)"
+		if [ "$tcpts" = "1" ]; then
+			diag_ok "TCP timestamps включены"
+		else
+			diag_warn "TCP timestamps отключены (net.ipv4.tcp_timestamps=0) — некоторые стратегии могут не работать"
+		fi
+	fi
+	if [ -r /proc/sys/net/netfilter/nf_conntrack_tcp_be_liberal ]; then
+		be_lib="$(cat /proc/sys/net/netfilter/nf_conntrack_tcp_be_liberal)"
+		if [ "$be_lib" = "1" ]; then
+			diag_ok "net.netfilter.nf_conntrack_tcp_be_liberal = 1"
+		else
+			if [ "$running" -eq 1 ]; then
+				diag_warn "net.netfilter.nf_conntrack_tcp_be_liberal = $be_lib (должно быть 1; перезапустите zapret)"
+			else
+				diag_warn "net.netfilter.nf_conntrack_tcp_be_liberal = $be_lib (будет установлено в 1 при запуске zapret)"
+			fi
+		fi
+	else
+		diag_info "Параметр nf_conntrack_tcp_be_liberal недоступен (модуль nf_conntrack ещё не загружен)"
+	fi
+
+	# --- Конфликты процессов / очередей ---
+	local other_ps
+	other_ps="$(ps -eo pid=,comm=,args= 2>/dev/null | awk '
+		$2 ~ /^(nfqws2?|winws2?|goodbyedpi)$/ {
+			cmd = $0
+			# skip our own installation processes
+			if (cmd ~ /--chdir=\/opt\/zapret-linux/ || cmd ~ /--chdir=.*zapret-linux/) next
+			print $1, $2
+		}' || true)"
+	if [ -n "$other_ps" ]; then
+		diag_warn "Обнаружены другие процессы обхода/DPI (возможен конфликт очереди 300):"
+		while IFS= read -r line; do diag_info "$line"; done <<< "$other_ps"
+	else
+		diag_ok "Конфликтующих процессов обхода (nfqws/nfqws2/winws) не найдено"
+	fi
+	local other_tables
+	other_tables="$(nft list tables 2>/dev/null | grep -Ev "inet $NFT_TABLE$" | grep -iE 'zapret|byedpi|goodbye' || true)"
+	if [ -n "$other_tables" ]; then
+		diag_warn "Найдены другие таблицы nftables, похожие на обход DPI:"
+		while IFS= read -r line; do diag_info "$line"; done <<< "$other_tables"
+	fi
+
+	# --- Прокси / VPN ---
+	local proxy_found=0 p
+	for p in http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY; do
+		if [ -n "${!p:-}" ]; then
+			diag_warn "Установлена переменная окружения $p=${!p}"
+			proxy_found=1
+		fi
+	done
+	[ "$proxy_found" -eq 0 ] && diag_ok "Переменные прокси не заданы"
+
+	local vpn_ifaces=""
+	if have ip; then
+		vpn_ifaces="$(ip -brief link show up 2>/dev/null | awk '$1 ~ /^(wg|tun|tap|ppp|tailscale|nordlynx|proton)/ {print $1}' | tr '\n' ' ' || true)"
+	fi
+	if [ -n "$vpn_ifaces" ]; then
+		diag_warn "Активны VPN-интерфейсы: $vpn_ifaces — некоторые VPN могут конфликтовать с zapret"
+	else
+		diag_ok "Активных VPN-интерфейсов не найдено"
+	fi
+
+	# --- DNS ---
+	if have resolvectl && systemctl is-active --quiet systemd-resolved 2>/dev/null; then
+		local dns_servers
+		dns_servers="$(resolvectl dns 2>/dev/null | awk '{$1=""; print}' | tr -s ' \n' ' ' | sed 's/^ //' | cut -c1-120)"
+		diag_ok "systemd-resolved активен (DNS: ${dns_servers:-не определены})"
+	else
+		if [ -r /etc/resolv.conf ]; then
+			local ns
+			ns="$(awk '$1=="nameserver" {printf "%s ", $2}' /etc/resolv.conf)"
+			diag_ok "DNS из /etc/resolv.conf: ${ns:-не указаны}"
+		else
+			diag_warn "/etc/resolv.conf не найден или недоступен"
+		fi
+	fi
+	diag_info "Если в браузере включён сторонний DNS-over-HTTPS (DoH), часть стратегий может не срабатывать."
+
+	# --- /etc/hosts ---
+	if [ -r "$HOSTS_FILE" ]; then
+		local yt_entries block_lines
+		yt_entries="$(awk -v begin="$HOSTS_BEGIN" -v end="$HOSTS_END" '
+			$0 == begin { skip = 1; next }
+			$0 == end   { skip = 0; next }
+			!skip && tolower($0) ~ /(^|[[:space:]])[^[:space:]]*(youtube\.com|youtu\.be)([[:space:]]|$)/ { print }
+		' "$HOSTS_FILE" || true)"
+		if [ -n "$yt_entries" ]; then
+			diag_warn "В /etc/hosts есть записи для youtube.com/youtu.be — это может мешать доступу к YouTube"
+		else
+			diag_ok "Записей youtube.com/youtu.be в /etc/hosts нет"
+		fi
+		if grep -qF "$HOSTS_BEGIN" "$HOSTS_FILE"; then
+			block_lines="$(awk -v begin="$HOSTS_BEGIN" -v end="$HOSTS_END" '
+				$0 == begin { inb = 1; next }
+				$0 == end   { inb = 0; next }
+				inb && NF    { n++ }
+				END { print n + 0 }
+			' "$HOSTS_FILE")"
+			diag_ok "В /etc/hosts установлен управляемый блок zapret-linux ($block_lines записей)"
+		else
+			diag_info "Управляемый блок zapret-linux в /etc/hosts не установлен (zapretctl update-hosts)"
+		fi
+	else
+		diag_warn "/etc/hosts не найден"
+	fi
+
+	# --- Файлы и настройки ---
+	local f missing_files=""
+	for f in \
+		"$LISTS/ipset-all.txt" \
+		"$LISTS/ipset-exclude.txt" \
+		"$LISTS/list-general.txt" \
+		"$LISTS/list-google.txt" \
+		"$LISTS/list-exclude.txt" \
+		"$LUA/blobs.lua" \
+		"$LUA/zapret-lib.lua" \
+		"$LUA/zapret-antidpi.lua"; do
+		[ -e "$f" ] || missing_files="$missing_files $(basename "$f")"
+	done
+	if [ -z "$missing_files" ]; then
+		diag_ok "Основные файлы списков и Lua на месте"
+	else
+		diag_fail "Отсутствуют файлы:$missing_files (переустановите проект через install.sh)"
+	fi
+
+	game_load
+	yws_build
+	diag_info "Game Filter: $GF_MODE | IPSet: $(ipset_status) | YouTube WS: $YWS_MODE | Автообновление: $(update_check_status)"
+
+	# --- Дополнительные конфликты (firewalld/ufw) ---
+	if systemd_available; then
+		if systemctl is-active --quiet firewalld 2>/dev/null; then
+			diag_warn "firewalld активен — при проблемах проверьте взаимодействие с таблицей inet $NFT_TABLE"
+		fi
+		if systemctl is-active --quiet ufw 2>/dev/null; then
+			diag_info "ufw активен (обычно не мешает nftables-правилам zapret-linux)"
+		fi
+	fi
+
+	echo
+	echo "=== ИТОГ: OK: $DIAG_OK, предупреждений: $DIAG_WARN, ошибок: $DIAG_FAIL ==="
+	[ "$DIAG_FAIL" -eq 0 ]
+}
+
+# ---------------------------------------------------------------------------
+# Status
+# ---------------------------------------------------------------------------
+
+cmd_status() {
+	local active svc_state proc_state
+	active="$(get_active_strategy 2>/dev/null || true)"
+	echo "zapret-linux $VERSION"
+	echo "Каталог: $ROOT"
+	if [ -n "$active" ]; then
+		echo "Стратегия: $active"
+	else
+		echo "Стратегия: не выбрана"
+	fi
+
+	if service_unit_installed; then
+		if systemd_available; then
+			local st en
+			st="$(systemctl is-active "$SERVICE_NAME" 2>/dev/null || true)"
+			en="$(systemctl is-enabled "$SERVICE_NAME" 2>/dev/null || true)"
+			echo "Служба $SERVICE_NAME: ${st:-unknown} (enabled: ${en:-unknown})"
+		else
+			echo "Служба $SERVICE_NAME: юнит установлен, но systemd недоступен"
+		fi
+	else
+		echo "Служба $SERVICE_NAME: не установлена"
+	fi
+
+	local -a pids=()
+	mapfile -t pids < <(list_nfqws_pids)
+	if [ "${#pids[@]}" -gt 0 ]; then
+		echo "Процесс nfqws2: запущен (PID: ${pids[*]})"
+		local p
+		for p in "${pids[@]}"; do
+			printf '  cmdline: %s\n' "$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | cut -c1-200)"
+		done
+	else
+		echo "Процесс nfqws2: не запущен"
+	fi
+
+	if [ "$(id -u)" -eq 0 ]; then
+		if nft list table inet "$NFT_TABLE" >/dev/null 2>&1; then
+			local rule_count
+			rule_count="$(nft -a list table inet "$NFT_TABLE" 2>/dev/null | grep -c 'queue ' || true)"
+			echo "nftables: таблица inet $NFT_TABLE загружена (правил queue: $rule_count)"
+		else
+			echo "nftables: таблица inet $NFT_TABLE не загружена"
+		fi
+		if [ -r /proc/sys/net/netfilter/nf_conntrack_tcp_be_liberal ]; then
+			echo "nf_conntrack_tcp_be_liberal: $(cat /proc/sys/net/netfilter/nf_conntrack_tcp_be_liberal)"
+		fi
+	else
+		echo "nftables: проверка требует root (sudo zapretctl status)"
+	fi
+
+	game_load
+	yws_build
+	echo "Game Filter: $GF_MODE ($GF_STATUS) TCP=$GF_TCP_RANGE UDP=$GF_UDP_RANGE"
+	echo "IPSet: $(ipset_status)"
+	echo "YouTube WS: $YWS_MODE"
+	echo "Auto-Update Check: $(update_check_status)"
+	return 0
+}
+
+# ---------------------------------------------------------------------------
+# Service / process control
+# ---------------------------------------------------------------------------
+
+# Executed by systemd as ExecStart (must NOT return; execs nfqws2)
+cmd_service_run() {
+	require_root
+	ensure_runtime_dir || die "Не удалось создать каталог $RUNTIME_DIR"
+	local strategy
+	strategy="$(get_active_strategy 2>/dev/null || true)"
+	if [ -z "$strategy" ]; then
+		strategy="general"
+	fi
+	if ! strategy="$(resolve_strategy "$strategy")"; then
+		print_red "Стратегия не найдена: $(get_active_strategy 2>/dev/null || echo general)"
+		exit 1
+	fi
+	local -a args=()
+	if ! build_nfqws_args "$strategy" args; then
+		print_red "Не удалось собрать аргументы для стратегии '$strategy'"
+		exit 1
+	fi
+	printf '%s\n' "$$" > "$PIDFILE" 2>/dev/null || true
+	if ! fw_apply; then
+		rm -f "$PIDFILE"
+		exit 1
+	fi
+	printf 'zapret-linux: запуск стратегии %s\n' "$strategy"
+	exec "$NFQWS2" --chdir="$ROOT" --qnum="$QNUM" --fwmark="$FW_MARK" "${args[@]}"
+}
+
+# Executed by systemd as ExecStopPost
+cmd_service_cleanup() {
+	fw_cleanup
+	rm -f "$PIDFILE" 2>/dev/null || true
+}
+
+# Executed by setsid in standalone mode
+cmd_run_standalone() {
+	local strategy="$1"
+	require_root
+	ensure_runtime_dir || die "Не удалось создать каталог $RUNTIME_DIR"
+	printf '%s\n' "$$" > "$PIDFILE" 2>/dev/null || true
+	local -a args=()
+	if ! build_nfqws_args "$strategy" args; then
+		print_red "Не удалось собрать аргументы для стратегии '$strategy'"
+		rm -f "$PIDFILE"
+		exit 1
+	fi
+	if ! fw_apply; then
+		rm -f "$PIDFILE"
+		exit 1
+	fi
+	printf 'zapret-linux: запуск стратегии %s (standalone, PID %s)\n' "$strategy" "$$"
+	exec "$NFQWS2" --chdir="$ROOT" --qnum="$QNUM" --fwmark="$FW_MARK" "${args[@]}"
+}
+
+start_standalone() {
+	local strategy="$1"
+	local log="$RUNTIME_DIR/nfqws2.log"
+	if ! ensure_runtime_dir; then
+		print_red "Не удалось создать каталог $RUNTIME_DIR (запустите через sudo)."
+		return 1
+	fi
+	: > "$log" 2>/dev/null || true
+	rm -f "$PIDFILE" 2>/dev/null || true
+	setsid "$SELF" _run_standalone "$strategy" </dev/null >"$log" 2>&1 &
+	local launcher=$!
+	local i=0 pid=""
+	# wait for nfqws2 to settle (bind queue or fail)
+	while [ "$i" -lt 40 ]; do
+		sleep 0.1
+		i=$((i + 1))
+		if [ -f "$PIDFILE" ]; then
+			IFS= read -r pid < "$PIDFILE" || true
+			pid="${pid//[^0-9]/}"
+			if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+				if [ "$i" -ge 8 ]; then
+					if kill -0 "$pid" 2>/dev/null; then
+						print_green "zapret-linux запущен (standalone, PID $pid, стратегия: $strategy)"
+						return 0
+					fi
+				fi
+			elif [ -n "$pid" ]; then
+				break
+			fi
+		elif ! kill -0 "$launcher" 2>/dev/null; then
+			break
+		fi
+	done
+	# failed to start
+	if [ -n "${pid:-}" ] && kill -0 "$pid" 2>/dev/null; then
+		kill -TERM "$pid" 2>/dev/null || true
+	fi
+	rm -f "$PIDFILE" 2>/dev/null || true
+	fw_cleanup 2>/dev/null || true
+	print_red "Не удалось запустить nfqws2 со стратегией '$strategy'."
+	if [ -s "$log" ]; then
+		print_dim "Последние строки журнала ($log):"
+		tail -n 15 "$log" | sed 's/^/    /'
+	fi
+	return 1
+}
+
+start_via_systemd() {
+	local strategy="$1"
+	systemctl restart "$SERVICE_NAME" || true
+	sleep 0.7
+	if systemctl is-active --quiet "$SERVICE_NAME"; then
+		print_green "Служба $SERVICE_NAME запущена (стратегия: $strategy)"
+		return 0
+	fi
+	print_red "Служба $SERVICE_NAME не запустилась."
+	if have journalctl; then
+		journalctl -u "$SERVICE_NAME" -n 15 --no-pager 2>/dev/null | sed 's/^/    /' || true
+	fi
+	return 1
+}
+
+cmd_start() {
+	require_root
+	local strategy="${1:-}"
+	if [ -n "$strategy" ]; then
+		strategy="$(resolve_strategy "$strategy")" || die "Стратегия не найдена: $1 (см. zapretctl list)"
+	else
+		strategy="$(get_active_strategy 2>/dev/null || true)"
+		[ -n "$strategy" ] || strategy="general"
+		strategy="$(resolve_strategy "$strategy")" || die "Активная стратегия не найдена: $strategy (выберите через zapretctl list / start <стратегия>)"
+	fi
+	load_user_lists
+	mkdir -p "$CONFIG_DIR"
+	printf '%s\n' "$strategy" > "$CONFIG_DIR/active_strategy"
+
+	local -a dry_args=()
+	if ! validate_strategy "$strategy"; then
+		print_dim "Проверка nfqws2 --dry-run не пройдена для стратегии '$strategy'."
+		build_nfqws_args "$strategy" dry_args 2>/dev/null || true
+		( cd "$ROOT" && "${NFQWS2}" --dry-run --chdir="$ROOT" --qnum="$QNUM" --fwmark="$FW_MARK" "${dry_args[@]}" ) 2>&1 | tail -n 10 | sed 's/^/    /' || true
+		die "Стратегия '$strategy' не прошла проверку nfqws2."
+	fi
+	print_dim "Активная стратегия: $strategy"
+
+	if service_mode_available; then
+		start_via_systemd "$strategy"
+		return $?
+	fi
+	stop_nfqws_processes 1 2>/dev/null || true
+	fw_cleanup 2>/dev/null || true
+	start_standalone "$strategy"
+}
+
+do_stop() {
+	local quiet="${1:-0}"
+	require_root
+	local stopped=0
+	if service_is_active; then
+		if ! systemctl stop "$SERVICE_NAME"; then
+			print_red "Не удалось остановить службу $SERVICE_NAME"
+		fi
+		stopped=1
+	fi
+	if stop_nfqws_processes 1; then
+		stopped=1
+	fi
+	fw_cleanup 2>/dev/null || true
+	rm -f "$PIDFILE" 2>/dev/null || true
+	if [ "$stopped" -eq 1 ]; then
+		[ "$quiet" = "1" ] || print_green "zapret-linux остановлен."
+	else
+		[ "$quiet" = "1" ] || print_dim "zapret-linux не запущен."
+	fi
+	return 0
+}
+
+cmd_stop() {
+	do_stop 0
+}
+
+cmd_restart() {
+	require_root
+	do_stop 1
+	cmd_start "${1:-}"
+}
+
+cmd_install_service() {
+	require_root
+	local strategy="${1:-}"
+	local unit_src="$ROOT/systemd/zapret-linux.service"
+	[ -f "$unit_src" ] || die "Шаблон юнита не найден: $unit_src"
+
+	if [ -n "$strategy" ]; then
+		strategy="$(resolve_strategy "$strategy")" || die "Стратегия не найдена: $1 (см. zapretctl list)"
+	else
+		strategy="$(get_active_strategy 2>/dev/null || true)"
+		[ -n "$strategy" ] || strategy="general"
+		strategy="$(resolve_strategy "$strategy")" || die "Стратегия не найдена: $strategy"
+	fi
+	if ! validate_strategy "$strategy"; then
+		die "Стратегия '$strategy' не прошла проверку nfqws2 --dry-run (см. zapretctl show '$strategy')"
+	fi
+
+	mkdir -p "$CONFIG_DIR"
+	printf '%s\n' "$strategy" > "$CONFIG_DIR/active_strategy"
+
+	if ! systemd_available; then
+		print_yellow "systemd недоступен — юнит установить нельзя, запускаю стратегию в standalone-режиме."
+		stop_nfqws_processes 1 2>/dev/null || true
+		fw_cleanup 2>/dev/null || true
+		start_standalone "$strategy"
+		return $?
+	fi
+
+	# Stop old things first
+	if service_unit_installed; then
+		systemctl stop "$SERVICE_NAME" 2>/dev/null || true
+	fi
+	stop_nfqws_processes 1 2>/dev/null || true
+	fw_cleanup 2>/dev/null || true
+
+	mkdir -p "$(dirname "$UNIT_PATH")"
+	sed "s|@ROOT@|$ROOT|g" "$unit_src" > "$UNIT_PATH" || die "Не удалось записать $UNIT_PATH"
+	chmod 644 "$UNIT_PATH"
+	systemctl daemon-reload || die "systemctl daemon-reload не удался"
+	if ! systemctl enable "$SERVICE_NAME" >/dev/null 2>&1; then
+		print_yellow "systemctl enable $SERVICE_NAME завершился с ошибкой — служба будет запускаться только вручную."
+	fi
+	print_dim "Юнит установлен: $UNIT_PATH (root: $ROOT)"
+	start_via_systemd "$strategy"
+}
+
+cmd_uninstall_service() {
+	require_root
+	if service_unit_installed; then
+		if systemd_available; then
+			systemctl disable --now "$SERVICE_NAME" 2>/dev/null || true
+		fi
+		rm -f "$UNIT_PATH"
+		if systemd_available; then
+			systemctl daemon-reload 2>/dev/null || true
+		fi
+		print_green "Служба $SERVICE_NAME удалена."
+	else
+		print_dim "Служба $SERVICE_NAME не установлена."
+	fi
+	stop_nfqws_processes 1 2>/dev/null || true
+	fw_cleanup 2>/dev/null || true
+	rm -f "$PIDFILE" 2>/dev/null || true
+	print_dim "Файлы проекта, списки и настройки в $ROOT сохранены."
+}
+
+cmd_list() {
+	local active
+	active="$(get_active_strategy 2>/dev/null || true)"
+	echo "Стратегии ($STRATEGIES):"
+	print_strategy_list 1
+	if [ -n "$active" ]; then
+		echo
+		echo "Активная: $active"
+	fi
+}
+
+cmd_show() {
+	local strategy="${1:-}"
+	if [ -z "$strategy" ]; then
+		strategy="$(get_active_strategy 2>/dev/null || true)"
+		[ -n "$strategy" ] || die "Стратегия не указана и активная не выбрана."
+	else
+		strategy="$(resolve_strategy "$strategy")" || die "Стратегия не найдена: $1"
+	fi
+	local -a args=()
+	build_nfqws_args "$strategy" args || die "Не удалось собрать аргументы для '$strategy' (см. zapretctl list)"
+	printf 'Стратегия: %s\n' "$strategy"
+	printf '%q ' "$NFQWS2" --chdir="$ROOT" --qnum="$QNUM" --fwmark="$FW_MARK" "${args[@]}"
+	printf '\n'
+}
+
+# Internal: print one expanded argument per line (used for tests/validation)
+cmd_dump_args() {
+	local strategy="${1:-}"
+	[ -n "$strategy" ] || die "Не указана стратегия"
+	strategy="$(resolve_strategy "$strategy")" || die "Стратегия не найдена: $1"
+	local -a args=()
+	build_nfqws_args "$strategy" args || die "Не удалось собрать аргументы для '$strategy'"
+	printf '%s\n' "${args[@]}"
+}
+
+# ---------------------------------------------------------------------------
+# Interactive menu
+# ---------------------------------------------------------------------------
+
+cmd_menu() {
+	if [ "$(id -u)" -ne 0 ]; then
+		if [ -t 0 ] && have sudo; then
+			print_dim "Запрашиваю права root..."
+			exec sudo -- "$SELF" _menu
+		fi
+		print_yellow "Меню требует права root: запустите 'sudo zapretctl menu'."
+	fi
+	menu_loop
+}
+
+menu_loop() {
+	load_user_lists
+	local notice=""
+	if update_check_enabled && [ -z "${ZAPRET_NO_UPDATE_CHECK:-}" ]; then
+		local latest
+		latest="$(fetch_latest_version)"
+		if [ -n "$latest" ] && [ "${VERSION%-linux}" != "$latest" ]; then
+			notice="Доступна новая версия: $latest (установлена ${VERSION%-linux}, порт $VERSION)"
+		fi
+	fi
+
+	local choice
+	while true; do
+		[ -t 1 ] && clear
+		game_load
+		yws_build
+
+		local active svc_state proc_state
+		active="$(get_active_strategy 2>/dev/null || true)"
+		if service_unit_installed; then
+			if systemd_available; then
+				if systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
+					svc_state="active"
+				else
+					svc_state="inactive"
+				fi
+			else
+				svc_state="systemd недоступен"
+			fi
+		else
+			svc_state="не установлена"
+		fi
+		local -a pids=()
+		mapfile -t pids < <(list_nfqws_pids)
+		if [ "${#pids[@]}" -gt 0 ]; then
+			proc_state="запущен (PID ${pids[*]})"
+		else
+			proc_state="не запущен"
+		fi
+
+		echo
+		echo "  ZAPRET SERVICE MANAGER v$VERSION"
+		if [ -n "$active" ]; then
+			echo "  Стратегия: $active"
+		else
+			echo "  Стратегия: не выбрана"
+		fi
+		echo "  Служба: $svc_state | nfqws2: $proc_state"
+		echo "  ----------------------------------------"
+		echo
+		echo "  :: СЛУЖБА"
+		if service_unit_installed; then
+			echo "     1. Переустановить службу"
+		else
+			echo "     1. Установить службу"
+		fi
+		echo "     2. Удалить службу"
+		echo "     3. Проверить статус"
+		echo
+		echo "  :: НАСТРОЙКИ"
+		printf '     4. Game Filter            [%s]\n' "$GF_STATUS"
+		printf '     5. IPSet Filter           [%s]\n' "$(ipset_status)"
+		printf '     6. Auto-Update Check      [%s]\n' "$(update_check_status)"
+		printf '     7. YouTube WS             [%s]\n' "$YWS_MODE"
+		echo "     8. Replace Active Fakes"
+		echo
+		echo "  :: ОБНОВЛЕНИЯ"
+		echo "     9. Update IPSet List"
+		echo "     10. Update Hosts File"
+		echo "     11. Check for Updates"
+		echo
+		echo "  :: ИНСТРУМЕНТЫ"
+		echo "     12. Run Diagnostics"
+		echo "     13. Run Tests"
+		echo
+		echo "  ----------------------------------------"
+		echo "     0. Выход"
+		echo
+		if [ -n "$notice" ]; then
+			print_yellow "  $notice"
+			echo
+		fi
+		read -r -p "   Выберите пункт (0-13): " choice || choice=0
+		choice="${choice:-0}"
+		case "$choice" in
+			1)
+				local strategy
+				strategy="$(read_strategy_choice "Выберите стратегию для службы (номер или имя, 0 — отмена): ")" || continue
+				cmd_install_service "$strategy" || true
+				pause
+				;;
+			2) cmd_uninstall_service || true; pause ;;
+			3) cmd_status || true; pause ;;
+			4) game_menu ;;
+			5)
+				local old
+				old="$(ipset_status)"
+				if ipset_toggle; then
+					print_green "IPSet: $old -> $(ipset_status)"
+					print_yellow "Перезапустите zapret (zapretctl restart), чтобы применить изменения."
+				fi
+				pause
+				;;
+			6)
+				cmd_update_check toggle || true
+				pause
+				;;
+			7) yws_menu ;;
+			8) replace_fakes_menu ;;
+			9) cmd_update_lists || true; pause ;;
+			10) cmd_update_hosts || true; pause ;;
+			11) cmd_check_updates || true; pause ;;
+			12) cmd_diagnostics || true; pause ;;
+			13)
+				if [ -x "$ROOT/utils/test-zapret.sh" ] || [ -f "$ROOT/utils/test-zapret.sh" ]; then
+					bash "$ROOT/utils/test-zapret.sh" || true
+				else
+					print_red "Скрипт тестов не найден: $ROOT/utils/test-zapret.sh"
+				fi
+				pause
+				;;
+			0) return 0 ;;
+			*) ;;
+		esac
+	done
+}
+
+# ---------------------------------------------------------------------------
+# Dispatch
+# ---------------------------------------------------------------------------
+
+cmd="${1:-}"
+if [ -z "$cmd" ]; then
+	if [ -t 0 ]; then
+		cmd="menu"
+	else
+		usage
+		exit 0
+	fi
+fi
+shift || true
+
+case "$cmd" in
+	-h|--help|help) usage ;;
+	version|--version) echo "zapret-linux $VERSION (Flowseal zapret-discord-youtube 2.0.0 port)" ;;
+	menu) cmd_menu ;;
+	_menu) menu_loop ;;
+	list|strategies) cmd_list "$@" ;;
+	start) cmd_start "$@" ;;
+	stop) cmd_stop "$@" ;;
+	restart) cmd_restart "$@" ;;
+	status) cmd_status "$@" ;;
+	install-service|install) cmd_install_service "$@" ;;
+	uninstall-service|remove-service) cmd_uninstall_service "$@" ;;
+	show) cmd_show "$@" ;;
+	_dump_args) cmd_dump_args "$@" ;;
+	game) cmd_game "$@" ;;
+	ipset) cmd_ipset "$@" ;;
+	youtube-ws|yws|youtube) cmd_youtube_ws "$@" ;;
+	update-check) cmd_update_check "$@" ;;
+	replace-fakes|fakes) cmd_replace_fakes "$@" ;;
+	update-lists|update-ipset) cmd_update_lists "$@" ;;
+	update-hosts) cmd_update_hosts "$@" ;;
+	check-updates) cmd_check_updates "$@" ;;
+	diagnostics|diag) cmd_diagnostics "$@" ;;
+	test-zapret|test)
+		if [ -f "$ROOT/utils/test-zapret.sh" ]; then
+			exec bash "$ROOT/utils/test-zapret.sh" "$@"
+		fi
+		die "Скрипт тестов не найден: $ROOT/utils/test-zapret.sh"
+		;;
+	_service_run) cmd_service_run ;;
+	_service_cleanup) cmd_service_cleanup ;;
+	_run_standalone) cmd_run_standalone "$@" ;;
+	*)
+		print_red "Неизвестная команда: $cmd"
+		echo
+		usage
+		exit 1
+		;;
+esac
