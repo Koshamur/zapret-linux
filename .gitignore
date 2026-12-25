@@ -1,6 +1,4 @@
 # Runtime and user state (see README)
-/config/*
-!/config/.gitkeep
 /utils/test results/
 /utils/game_filter.enabled
 /utils/youtube_ws.enabled
@@ -13,7 +11,6 @@
 # Editors / OS
 .vscode/
 .idea/
-*.code-workspace
 *.swp
 .DS_Store
 Thumbs.db
