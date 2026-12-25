@@ -1,0 +1,19 @@
+# Runtime and user state (see README)
+/config/*
+!/config/.gitkeep
+/utils/test results/
+/utils/game_filter.enabled
+/utils/youtube_ws.enabled
+/ipset_switched.flag
+/lists/ipset-exclude-user.txt
+/lists/list-general-user.txt
+/lists/list-exclude-user.txt
+/lists/ipset-all.test-backup.txt
+
+# Editors / OS
+.vscode/
+.idea/
+*.code-workspace
+*.swp
+.DS_Store
+Thumbs.db
