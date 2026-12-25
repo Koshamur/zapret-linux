@@ -288,31 +288,6 @@ sudo sed -i '/^# >>> zapret-linux hosts begin >>>$/,/^# <<< zapret-linux hosts e
 - **Нет nftables-правил.** Проверьте `sudo nft list table inet zapret_linux`; если таблица
   отсутствует при запущенном `nfqws2` — перезапустите `zapretctl restart`.
 
-```
-zapret-linux/
-├── .github/
-│   ├── workflows/checks.yml      # CI: bash -n + ShellCheck
-│   └── ISSUE_TEMPLATE/bug_report.yml
-├── .gitattributes                # LF, бинарные файлы, vendor-разметка Lua
-├── .gitignore                    # runtime-состояние и пользовательские файлы
-├── zapretctl                     # главный CLI/меню (bash)
-├── install.sh / uninstall.sh     # установка/удаление (root)
-├── lib/common.sh                 # общие функции (nfqws2-аргументы, nftables, ipset, ...)
-├── systemd/zapret-linux.service  # шаблон systemd-юнита (@ROOT@)
-├── strategies/*.args             # 24 стратегии (порт general*.bat)
-├── bin/                          # nfqws2 (zapret2 1.0.9) + фейки *.bin
-├── lua/                          # lua-скрипты zapret2/Flowseal
-├── lists/                        # списки доменов/IP и ipset-all.txt(.backup)
-├── utils/
-│   ├── test-zapret.sh            # тесты (порт test zapret.ps1)
-│   ├── targets.txt               # цели стандартных тестов
-│   ├── hosts.flowseal            # копия hosts Flowseal (справочно)
-│   └── check_updates.enabled     # флаг автопроверки обновлений (опционально)
-├── config/.gitkeep               # active_strategy создаётся при выборе стратегии
-├── LICENSE.txt                   # MIT и атрибуция сторонних компонентов
-└── README.md
-```
-
 ## Благодарности и лицензия
 
 Проект распространяется под лицензией **MIT** — см. [LICENSE.txt](LICENSE.txt).
