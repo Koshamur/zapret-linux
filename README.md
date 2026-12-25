@@ -49,29 +49,6 @@
 - [Структура проекта](#структура-проекта)
 - [Благодарности и лицензия](#благодарности-и-лицензия)
 
-## Что это и чем отличается от Windows-версии
-
-| Windows (оригинал) | zapret-linux |
-|---|---|
-| `winws2.exe` (zapret2) + WinDivert | `bin/nfqws2` (статический, zapret2 1.0.9) + nftables |
-| `service.bat` (меню, установка через `sc`) | `zapretctl` (меню + CLI) + systemd-юнит `zapret-linux.service` |
-| 24 файла `general*.bat` | 24 файла `strategies/general*.args` (один аргумент на строку) |
-| Переменные `%GameFilterTCP%` и т.п. в bat | Плейсхолдеры `%GameFilterTCP%`, `%GameFilterUDP%`, `%YoutubeWSOptions%`, `%YoutubeWSProfile%` в `.args` |
-| Lua-скрипты и списки из комплекта | Те же `lua/*.lua`, `lists/*`, `bin/*.bin` (фейки) |
-| `utils/test zapret.ps1` | `utils/test-zapret.sh` |
-| Изменение hosts, ipset-списков | `update-hosts`, `update-lists` (те же данные Flowseal) |
-| WinDivert-драйвер, `sc`, реестр, сброс кэша ARP/DNS через Windows API | Не нужны: вместо этого nftables, systemd, `resolvectl` |
-
-Правила nftables (таблица `inet zapret_linux`, очередь NFQUEUE `300`) повторяют логику
-zapret2/Flowseal:
-
-- `postrouting` (priority 101): TCP-порты `80,443,2053,2083,2087,2096,8443` (20 пакетов),
-  UDP-порты `443,19294-19344,50000-50100` (5 пакетов) + порты Game Filter;
-- `prerouting` (priority -101): обратные порты (10 TCP / 3 UDP пакетов), сброс
-  `ICMP/ICMPv6 time-exceeded`, относящихся к десинхронизированным соединениям;
-- `output` (priority -401): `notrack` для соединений с меткой `0x40000000`;
-- метки `0x40000000` / `0x20000000`, `net.netfilter.nf_conntrack_tcp_be_liberal = 1`.
-
 ## Требования
 
 - root для запуска/остановки/тестов (nftables, NFQUEUE, systemd);
@@ -91,25 +68,9 @@ cd zapret-linux
 sudo ./install.sh
 ```
 
-Что делает установщик:
-
-1. Останавливает ранее запущенный zapret-linux и удаляет старую таблицу `inet zapret_linux`.
-2. Копирует проект в `/opt/zapret-linux` (путь можно переопределить `ZAPRET_INSTALL_DIR=...`).
-   При повторной установке сохраняются: `lists/*-user.txt`, `lists/ipset-all.txt`,
-   `lists/ipset-all.txt.backup`, `utils/game_filter.enabled`, `utils/youtube_ws.enabled`,
-   `utils/check_updates.enabled`, `config/active_strategy`, а также уже заменённые
-   `bin/ACTIVE_DISCORD_UDP.bin` и `bin/ACTIVE_GAME_UDP.bin`.
-3. Создаёт симлинк `/usr/local/bin/zapretctl -> /opt/zapret-linux/zapretctl`.
-4. Пишет `/etc/sysctl.d/90-zapret-linux.conf` (`net.netfilter.nf_conntrack_tcp_be_liberal = 1`)
-   и `/etc/modules-load.d/zapret-linux.conf` (`nfnetlink_queue`, `nf_conntrack`).
-5. Устанавливает `/etc/systemd/system/zapret-linux.service` с подставленным путём
-   (юнит включается через `systemctl enable`, но не запускается).
-6. Ничего не запускает автоматически.
-
 После установки:
 
 ```bash
-sudo -v                 # кэшировать пароль sudo для меню
 zapretctl menu          # интерактивное меню (само запросит sudo при необходимости)
 # или сразу установить стратегию и запустить службу:
 sudo zapretctl install-service general
@@ -129,16 +90,6 @@ sudo zapretctl status                   # состояние службы/про
 sudo zapretctl restart                  # перезапустить активную стратегию
 sudo zapretctl stop                     # остановить
 ```
-
-`start` работает так:
-
-- если systemd-юнит установлен и systemd доступен — выполняется `systemctl restart zapret-linux.service`;
-- иначе запускается standalone-процесс `nfqws2` в фоне (`setsid`), PID-файл
-  `/run/zapret-linux/nfqws2.pid`, лог `/run/zapret-linux/nfqws2.log`.
-
-`install-service [стратегия]` генерирует `/etc/systemd/system/zapret-linux.service`,
-проверяет стратегию через `nfqws2 --dry-run`, сохраняет `config/active_strategy`,
-делает `daemon-reload`, `enable` и запускает службу.
 
 ## Интерактивное меню
 
@@ -207,22 +158,6 @@ zapretctl [команда] [аргументы]
 ```
 
 Без аргументов в неинтерактивном режиме (pipe/редирект) выводится справка.
-
-### Стратегии
-
-Файлы `strategies/<имя>.args` — по одному аргументу `nfqws2` на строку.
-Пустые строки и строки, начинающиеся с `#`, игнорируются. `zapretctl` сам добавляет
-`--chdir=<корень> --qnum=300 --fwmark=0x40000000` и подставляет плейсхолдеры:
-
-| Плейсхолдер | Значение |
-|---|---|
-| `%GameFilterTCP%` | TCP-диапазон Game Filter или `12` (Game Filter выключен / только UDP) |
-| `%GameFilterUDP%` | UDP-диапазон Game Filter или `12` |
-| `%YoutubeWSOptions%` | доп. опции WSSIZE (пусто при `youtube-ws disabled`) |
-| `%YoutubeWSProfile%` | профиль `GooglevideoWS` (пусто при `youtube-ws disabled`) |
-
-Посмотреть итоговую команду: `zapretctl show "general (ALT5)"`.
-Проверить аргументы без запуска: `bin/nfqws2 --dry-run ...` (это же делает `install-service`).
 
 ### Game Filter
 
@@ -304,59 +239,6 @@ sudo zapretctl update-hosts --remove  # удалить управляемый б
   при старте меню (`utils/check_updates.enabled`). Отключить проверку в одном запуске
   можно переменной `ZAPRET_NO_UPDATE_CHECK=1`.
 
-## Тесты стратегий
-
-```bash
-sudo zapretctl test-zapret --type standard --configs all
-# или напрямую:
-sudo /opt/zapret-linux/utils/test-zapret.sh --type dpi --configs "general (ALT5),general"
-```
-
-Без `--type`/`--configs` (в терминале) параметры запрашиваются интерактивно:
-тип теста (стандартные / DPI checkers) и выбор стратегий (`all`, номера `1,3,5`,
-диапазоны `2-7`, `0` = все, или имена стратегий).
-
-### Режимы
-
-- **`standard`** — по целям из `utils/targets.txt`: HTTP (`--http1.1`), TLS 1.2
-  (`--tlsv1.2 --tls-max 1.2`), TLS 1.3 (`--tlsv1.3 --tls-max 1.3`) и `ping` (1 пакет, таймаут 1 с).
-  Статусы: `OK`, `SSL` (ошибка DNS/сертификата), `UNSUP` (curl не поддерживает протокол),
-  `ERROR`, `Timeout`.
-- **`dpi`** — DPI checkers (TCP 16–20KB freeze): POST-запрос `Range: bytes=0-65535` с
-  64KB случайных данных по HTTPS к целям из `suite.v2.json` (hyperion-cs), статусы
-  `OK`, `FAIL`, `UNSUPPORTED`, `LIKELY_BLOCKED` (заморозка 16–20KB).
-
-На время DPI-тестов IPSet временно переключается в `any`, а после завершения
-(включая прерывание) восстанавливается. Запущенный zapret останавливается на время тестов
-и восстанавливается после них.
-
-Цели `utils/targets.txt` задаются в формате:
-
-```
-DiscordMain = "https://discord.com"
-YouTubeShort = "https://youtu.be"
-GoogleDNS8888 = "PING:8.8.8.8"
-```
-
-Параметры (переменные окружения):
-
-| Переменная | По умолчанию | Назначение |
-|---|---|---|
-| `TEST_CURL_TIMEOUT` | 4 | таймаут curl в standard, сек |
-| `TEST_MAX_PARALLEL` | 8–16 (2×CPU) | параллельных целей в standard |
-| `MONITOR_TIMEOUT` | 5 | таймаут curl в dpi, сек |
-| `MONITOR_RANGE` | 65536 | размер POST-диапазона в dpi, байт |
-| `MONITOR_MAX_PARALLEL` | 8–16 (2×CPU) | параллельных целей в dpi |
-| `MONITOR_HOST` | — | проверить только указанный хост вместо `suite.v2.json` |
-| `DPI_SUITE_URL` | hyperion-cs `suite.v2.json` | URL списка целей DPI |
-
-Результаты:
-
-- отчёт: `utils/test results/test_results_<ГГГГ-ММ-ДД_ЧЧ-ММ-СС>.txt` (в `/opt/zapret-linux`,
-  поэтому запускайте через `sudo`);
-- в консоль выводится аналитика по каждой стратегии и **лучшая стратегия**
-  (в standard — по числу HTTP OK, затем Ping OK; в dpi — по числу OK).
-
 ## Диагностика
 
 ```bash
@@ -378,7 +260,6 @@ sudo zapretctl diagnostics
 sudo ./uninstall.sh            # из исходного каталога
 # или:
 sudo /opt/zapret-linux/uninstall.sh
-sudo ./uninstall.sh -y         # без подтверждения
 ```
 
 Удаляет службу (disable --now), таблицу `inet zapret_linux`, симлинк, файлы sysctl и
@@ -409,8 +290,6 @@ sudo sed -i '/^# >>> zapret-linux hosts begin >>>$/,/^# <<< zapret-linux hosts e
 - **Нет nftables-правил.** Проверьте `sudo nft list table inet zapret_linux`; если таблица
   отсутствует при запущенном `nfqws2` — перезапустите `zapretctl restart`.
 
-## Структура проекта
-
 ```
 zapret-linux/
 ├── .github/
@@ -436,10 +315,6 @@ zapret-linux/
 └── README.md
 ```
 
-Пользовательские и runtime-файлы (`config/active_strategy`, `lists/*-user.txt`,
-`utils/game_filter.enabled`, `utils/youtube_ws.enabled`, `utils/test results/`) перечислены
-в `.gitignore` и в репозиторий не попадают.
-
 ## Благодарности и лицензия
 
 Проект распространяется под лицензией **MIT** — см. [LICENSE.txt](LICENSE.txt).
@@ -450,6 +325,4 @@ zapret-linux/
 - [Flowseal/zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube) —
   Windows-сборка, 24 стратегии, списки, hosts и логика тестирования.
 - [hyperion-cs/dpi-checkers](https://github.com/hyperion-cs/dpi-checkers) — цели для
-  DPI-тестов (`suite.v2.json`).
-
-WinDivert в Linux-версии не используется и не распространяется.
+  DPI-тестов (`suite.v2.json`
